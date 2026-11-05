@@ -61,8 +61,15 @@ def resolve(data, workspace, host_id, topic, stamp, source_project_id=None,
         if root == path or path in root.parents:
             matches.append((len(path.parts), project, path))
     if not matches:
-        reason = 'source_checkout_differs_from_project_local' if source_project_id else 'no_saved_project_for_workspace'
-        return {'status': 'unresolved', 'reason': reason, 'workspace': str(root)}
+        if source_project_id:
+            return {'status': 'unresolved', 'reason': 'source_checkout_differs_from_project_local',
+                    'workspace': str(root)}
+        resolved_title = title if title is not None else f'{clean(topic)} · 接续 {stamp}'
+        if not isinstance(resolved_title, str) or not resolved_title.strip():
+            raise ValueError('Title cannot be empty')
+        return {'status': 'resolved', 'basis': 'no_saved_project_for_workspace',
+                'source_workspace': str(root), 'expected_cwd': None,
+                'target': {'type': 'projectless'}, 'title': resolved_title}
     depth = max(m[0] for m in matches)
     closest = [m for m in matches if m[0] == depth]
     if len(closest) != 1:

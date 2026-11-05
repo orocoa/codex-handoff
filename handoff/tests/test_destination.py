@@ -115,20 +115,20 @@ class DestinationTests(unittest.TestCase):
         self.assertEqual((main / 'state.txt').read_text(), 'original')
         self.assertEqual((linked / 'state.txt').read_text(), 'latest uncommitted work')
         unverified = self.run_plan([project(path=str(main), git=True)], str(linked))
-        self.assertEqual(unverified['status'], 'unresolved')
+        self.assertEqual(unverified['target'], {'type': 'projectless'})
 
     def test_nested_workspace_chooses_deepest_root(self):
         r = self.run_plan([project(), project('models', '/projects/PC/models')], '/projects/PC/models/output')
         self.assertEqual(r['target']['projectId'], 'models')
 
     def test_component_boundary_avoids_pc_copy(self):
-        self.assertEqual(self.run_plan(workspace='/projects/PC-copy')['status'], 'unresolved')
+        self.assertEqual(self.run_plan(workspace='/projects/PC-copy')['target'], {'type': 'projectless'})
 
     def test_same_name_elsewhere_does_not_match(self):
-        self.assertEqual(self.run_plan([project(path='/other/PC')])['status'], 'unresolved')
+        self.assertEqual(self.run_plan([project(path='/other/PC')])['target'], {'type': 'projectless'})
 
     def test_other_host_same_path_does_not_match(self):
-        self.assertEqual(self.run_plan([project(host='remote')])['status'], 'unresolved')
+        self.assertEqual(self.run_plan([project(host='remote')])['target'], {'type': 'projectless'})
 
     def test_duplicate_matching_roots_are_ambiguous(self):
         self.assertEqual(self.run_plan([project(), project('second')])['reason'], 'ambiguous_project_match')
@@ -143,10 +143,11 @@ class DestinationTests(unittest.TestCase):
     def test_unknown_git_status_does_not_guess(self):
         self.assertEqual(self.run_plan([project(git=None)])['status'], 'unresolved')
 
-    def test_no_project_does_not_silently_create_projectless(self):
+    def test_no_selected_project_keeps_no_folder_selected(self):
         r = self.run_plan([])
-        self.assertEqual(r['status'], 'unresolved')
-        self.assertNotIn('target', r)
+        self.assertEqual(r['status'], 'resolved')
+        self.assertEqual(r['target'], {'type': 'projectless'})
+        self.assertIsNone(r['expected_cwd'])
 
     def test_explicit_title_and_retry_stability(self):
         self.assertEqual(self.run_plan(title='我的最终模型')['title'], '我的最终模型')

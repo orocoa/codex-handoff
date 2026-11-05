@@ -1,6 +1,6 @@
 # App Server 备用路径与桌面端写入所有权
 
-仅在用户明确要求交接，且检查当前工具目录及可用工具搜索后，原生 `list_projects`/`create_thread` 仍不可用时使用此路径。历史任务的工具可用性不能证明当前任务的工具可用性。优先使用原生 `project/local` 创建，以免启动独立的写入进程。
+仅在用户明确要求交接已选项目，且检查当前工具目录及可用工具搜索后，原生 `list_projects`/`create_thread` 仍不可用时使用此路径。历史任务的工具可用性不能证明当前任务的工具可用性。优先使用原生创建，以免启动独立的写入进程。已知未选项目或用户明确要求不选文件夹时，使用原生 projectless，不查项目；本适配器必需的 cwd 不能模拟“不选文件夹”。原生 projectless 能力实际不可用时报告限制，不绑定来源目录或登记项目来替代。
 
 [官方 App Server 协议](https://learn.chatgpt.com/docs/app-server)说明了 `initialize` → `initialized`、`thread/start`、`turn/start` 和 `turn/interrupt`。备用路径使用独立客户端：它运行首轮时，桌面端可能显示 **This is open in another app**。启动一轮不会把写入所有权转交给桌面端。不要将其描述为可以立即在桌面端交互续做。
 
@@ -8,7 +8,7 @@
 
 此备用路径保留实际观察到的标量 `approval_policy`，支持 `on-request` 和 `never`；无需切换为交互式权限。API 格式校验会拒绝缺失、已停用或不支持的细粒度策略，而不会修改它们。适配器无法保留的策略格式应使用原生派发。此路径不能替代或绕过原生审批拒绝。[官方 App Server thread/start 示例](https://learn.chatgpt.com/docs/app-server)明确使用 `never`；[配置参考](https://learn.chatgpt.com/docs/config-file/config-reference)说明了受支持的标量值。核查日期：2026-10-02。
 
-使用一个只读 App Server 连接（`codex app-server --stdio`），以 `capabilities.experimentalApi: true` 初始化，通过 `thread/read` 读取确切的来源任务，并分页读取 `project/list`，直到确认已保存的 Local 项目。匹配实际来源 Project ID，或此主机上唯一的规范根目录，不能只按名称匹配。保持同一个 `projectId`；分别记录实际来源 cwd 和已核实的目的地 cwd。旧收据默认以来源目录为目的地；存在 `destination_workspace` 时使用该字段。不要创建 worktree 或改用无项目任务。读取完成后关闭这个路由连接。
+项目模式使用一个只读 App Server 连接（`codex app-server --stdio`），以 `capabilities.experimentalApi: true` 初始化，通过 `thread/read` 读取确切的来源任务，并分页读取 `project/list`，直到确认已保存的 Local 项目。匹配实际来源 Project ID，或此主机上唯一的规范根目录，不能只按名称匹配。保持同一个 `projectId`；分别记录实际来源 cwd 和已核实的目的地 cwd。旧项目收据默认以来源目录为目的地；存在 `destination_workspace` 时使用该字段。不要创建 worktree，也不要将已选项目的真实失配降级为无项目任务。读取完成后关闭这个路由连接。
 
 记录 `thread/read` 返回的确切来源 rollout `path`。派发助手通过必需参数 `--source-rollout`，核对其 `session_meta.id` 与收据、最新 `turn_context.cwd` 与工作区是否一致。它保留实际观察到的模型、`session_meta.model_provider`、推理强度、审批策略、审批审核者、沙箱及显式工作区根目录。缺失的提供方或根目录属于未知信息，应拒绝；显式空根目录数组保持为空，并在实际生效的响应中核验。这些是每个任务的设置，不是对全局配置的修改。不要伪造来源 rollout 或设置以取得更广的访问权限。助手会拒绝缺失或不支持的上下文、命名权限配置及不支持的沙箱模式；应使用原生派发或报告具体限制。遵守当前主机或用户更严格的约束，不要照搬较旧、较宽的设置。在 workspace-write 下，位于来源目录上层的目的地必须已被观察到的来源可写根目录覆盖；改变 cwd 不得悄悄扩大可写范围。不支持的情况需要原生派发或准确的限制说明，不能扩大权限。
 
@@ -16,7 +16,7 @@
 
 ## 仅派发一次
 
-按照 [dispatch.md](dispatch.md) 准备交接包、简短接收提示、历史及已认领收据，然后运行：
+按照 [dispatch.md](dispatch.md) 准备项目模式交接包、接收提示、历史及已认领收据，然后运行；已冻结提示原样保留，不因改用备用端而重写：
 
 ```text
 python3 <skill-dir>/scripts/appserver_dispatch.py --detach \

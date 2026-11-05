@@ -49,6 +49,10 @@ def validate(data):
     for key in ('packet_path', 'packet_sha256', 'invocation_id', 'source_thread_id', 'source_workspace'):
         if not isinstance(data.get(key), str) or not data[key]:
             raise ValueError('Invalid receipt identity; original retained')
+    if 'target_type' in data and data['target_type'] not in ('project', 'projectless'):
+        raise ValueError('Invalid target type; original retained')
+    if data.get('target_type') == 'projectless' and 'destination_workspace' in data:
+        raise ValueError('Projectless receipt cannot bind a destination workspace')
     if 'destination_workspace' in data:
         destination = data['destination_workspace']
         if not isinstance(destination, str) or not destination.strip() or not Path(destination).is_absolute():
@@ -89,11 +93,18 @@ def save(path, data):
     atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
 
 
-def prepare(path, packet, invocation_id, source_thread_id, source_workspace, destination_workspace=None):
+def prepare(path, packet, invocation_id, source_thread_id, source_workspace, destination_workspace=None,
+            target_type=None):
     packet = Path(packet).resolve()
     identity = {'packet_path': str(packet), 'packet_sha256': hashlib.sha256(packet.read_bytes()).hexdigest(),
                 'invocation_id': invocation_id, 'source_thread_id': source_thread_id,
                 'source_workspace': str(Path(source_workspace).resolve())}
+    if target_type is not None:
+        if target_type not in ('project', 'projectless'):
+            raise ValueError('Invalid target type')
+        identity['target_type'] = target_type
+    if target_type == 'projectless' and destination_workspace is not None:
+        raise ValueError('Projectless receipt cannot bind a destination workspace')
     if destination_workspace is not None:
         if not isinstance(destination_workspace, (str, Path)) or not Path(destination_workspace).is_absolute():
             raise ValueError('Destination workspace must be an absolute path')

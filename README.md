@@ -4,11 +4,11 @@
 
 [简体中文](README.zh-CN.md)
 
-A **macOS Codex desktop** skill for Chinese- and English-speaking users who do not want to copy-paste context: hand work into a fresh chat inside the same saved **Local** project, with the necessary context already packed.
+A **macOS Codex desktop** skill for Chinese- and English-speaking users who do not want to copy-paste context: hand work into a fresh chat with the necessary context already packed. Keep the selected **Local** project, or stay without a folder when none is selected.
 
 ## Usage
 
-In a saved local project, type `@handoff` (or the Chinese trigger `@任务交接`), select the **Codex task handoff** skill, and send. Or run:
+Type `@handoff` (or the Chinese trigger `@任务交接`), select the **Codex task handoff** skill, and send. Or run:
 
 ```text
 $handoff
@@ -22,7 +22,7 @@ The skill verifies the project, writes a handoff record, opens the continuation 
 
 ## Install
 
-Requires **macOS Codex desktop**, **Python 3.9+**, a **saved local project**, plus write access and native project/chat tool permissions.
+Requires **macOS Codex desktop**, **Python 3.9+**, write access for handoff records, and native chat tools. A saved Local project is optional; chats without a selected folder stay projectless.
 
 Ask Codex to install the full `handoff/` directory:
 
