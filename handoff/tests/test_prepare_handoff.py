@@ -199,6 +199,44 @@ class FastPreparation(unittest.TestCase):
         self.assertEqual(retry['prompt'].encode(), original_prompt)
         self.assertEqual(Path(first['prompt_file']).read_bytes(), original_prompt)
 
+    def test_missing_v19_inline_prompt_recovers_exact_bound_bytes(self):
+        # Exercise the missing-file branch without deleting any generated files.
+        real_is_file = Path.is_file
+        for kind in ('project', 'projectless'):
+            for continuation in ('continue_now', 'wait_for_user', 'complete'):
+                with self.subTest(kind=kind, continuation=continuation):
+                    plan = dict(self.plan, invocation_id=kind + '-' + continuation,
+                                continuation=continuation, model='gpt-6-astra', thinking='ultra',
+                                history_dir=str(self.root / 'custom-history'))
+                    if kind == 'projectless':
+                        plan.pop('project_id')
+                        plan['target_type'] = kind
+                    with patch.object(prepare_handoff, 'receiver_prompt',
+                                      prepare_handoff.inline_receiver_prompt_v19):
+                        first = prepare_handoff.prepare(plan)
+                    prompt = Path(first['prompt_file'])
+                    saved = {p: p.read_bytes() for p in (prompt, Path(first['packet']),
+                             Path(first['packet']).with_suffix('.request.json'))}
+                    with patch.object(Path, 'is_file', lambda p: False if p == prompt else real_is_file(p)):
+                        retry = prepare_handoff.prepare(plan)
+                    self.assertFalse(retry['may_create'])
+                    self.assertEqual(retry['attempt_id'], first['attempt_id'])
+                    self.assertEqual(retry['prompt'].encode(), saved[prompt])
+                    for path, content in saved.items():
+                        self.assertEqual(path.read_bytes(), content)
+
+    def test_missing_unknown_bound_prompt_does_not_use_current_wording(self):
+        # A bound prompt from an unknown renderer cannot be guessed on recovery.
+        with patch.object(prepare_handoff, 'receiver_prompt', return_value='Unknown future renderer'):
+            first = prepare_handoff.prepare(self.plan)
+        prompt = Path(first['prompt_file'])
+        real_is_file = Path.is_file
+        with patch.object(Path, 'is_file', lambda p: False if p == prompt else real_is_file(p)):
+            with self.assertRaisesRegex(ValueError, 'cannot be reconstructed'):
+                prepare_handoff.prepare(self.plan)
+        self.assertEqual(dispatch.read(Path(first['receipt']))['attempt_id'], first['attempt_id'])
+        self.assertEqual(prompt.read_text(), 'Unknown future renderer')
+
     def test_history_failure_does_not_freeze_request_or_allow_claim(self):
         with patch.object(prepare_handoff.history, 'publish', side_effect=OSError('injected history failure')):
             with self.assertRaises(OSError):
