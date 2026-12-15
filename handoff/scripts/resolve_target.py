@@ -2,6 +2,7 @@
 """Read-only local Project/title plan from a fresh desktop or App Server inventory."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,11 +12,54 @@ def clean(text):
     return ' '.join(text.replace('·', ' ').replace('|', ' ').replace('｜', ' ').split())
 
 
-def git_root(path):
-    """Probe only a selected path; never fan out over unrelated projects."""
+def _has_git_marker(directory):
+    # lstat also sees dangling links. Permission errors must not count as absence.
+    try:
+        (directory / '.git').lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def git_root(path, *, timeout=10):
+    """Return the checkout, None for a verified non-repository, or raise on uncertainty."""
+    path = Path(path).resolve(strict=True)
     probe = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'],
-                           capture_output=True, text=True, timeout=10)
-    return Path(probe.stdout.strip()).resolve() if probe.returncode == 0 else None
+                           capture_output=True, text=True, timeout=timeout,
+                           env=dict(os.environ, LC_ALL='C'))
+    mount = None
+    if probe.returncode == 0:
+        root = Path(probe.stdout.removesuffix('\n'))
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError('Invalid Git checkout root')
+        root = root.resolve()
+        if root != path and root not in path.parents:
+            raise ValueError('Git checkout does not contain the selected directory')
+    else:
+        # Exit 128 also covers broken worktrees and access failures. Only accept
+        # Git's ordinary discovery misses, in the C locale fixed above.
+        if probe.returncode != 128 or probe.stdout:
+            raise ValueError('Git checkout could not be verified')
+        message = probe.stderr.strip()
+        if message != 'fatal: not a git repository (or any of the parent directories): .git':
+            match = re.fullmatch(r'fatal: not a git repository \(or any parent up to mount point (/.*)\)\n'
+                                 r'Stopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.',
+                                 message)
+            if not match or Path(match[1]) not in (path, *path.parents):
+                raise ValueError('Git checkout could not be verified')
+            mount = Path(match[1])
+        root = None
+
+    # Git can silently skip an incomplete .git directory and discover a parent
+    # checkout, or report no repository at all. Never route past that boundary.
+    for directory in (path, *path.parents):
+        if directory == root:
+            break
+        if _has_git_marker(directory):
+            raise ValueError('Unverified nested Git metadata')
+        if directory == mount:
+            break
+    return root
 
 
 def resolve(data, workspace, host_id, topic, stamp, source_project_id=None,
@@ -83,20 +127,20 @@ def resolve(data, workspace, host_id, topic, stamp, source_project_id=None,
     if not appserver and type(match.get('isGitRepository')) is not bool:
         return {'status': 'unresolved', 'reason': 'missing_project_label_or_git_status'}
     # A nested source needs a checkout check even when the saved container is non-Git.
-    # For an exact native non-Git root, the fresh inventory already supplies this fact.
-    if appserver or match.get('isGitRepository') or root != project_path:
-        try:
-            checkout = git_root(root)
-        except (OSError, subprocess.TimeoutExpired):
-            return {'status': 'unresolved', 'reason': 'source_git_checkout_unverified'}
-        if match.get('isGitRepository') and checkout is None:
-            return {'status': 'unresolved', 'reason': 'source_git_checkout_unverified'}
-        if checkout is not None and checkout != project_path:
-            # A non-Git saved folder may itself be inside a larger checkout;
-            # reject only an unrelated checkout nested within the saved folder.
-            if match.get('isGitRepository') or project_path in checkout.parents:
-                return {'status': 'unresolved', 'reason': 'source_checkout_differs_from_project_local',
-                        'source_workspace': str(root), 'matched_project_path': str(project_path)}
+    # A matching native non-Git root needs no Git process unless local metadata disagrees.
+    try:
+        probe = appserver or match.get('isGitRepository') or root != project_path or _has_git_marker(root)
+        checkout = git_root(root) if probe else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {'status': 'unresolved', 'reason': 'source_git_checkout_unverified'}
+    if match.get('isGitRepository') and checkout is None:
+        return {'status': 'unresolved', 'reason': 'source_git_checkout_unverified'}
+    if checkout is not None and checkout != project_path:
+        # A non-Git saved folder may itself be inside a larger checkout;
+        # reject only an unrelated checkout nested within the saved folder.
+        if match.get('isGitRepository') or project_path in checkout.parents:
+            return {'status': 'unresolved', 'reason': 'source_checkout_differs_from_project_local',
+                    'source_workspace': str(root), 'matched_project_path': str(project_path)}
     basis = ('verified_source_task_project_id' if source_project_id else
              'canonical_exact_path' if root == project_path else 'deepest_containing_project')
     label = match['label']

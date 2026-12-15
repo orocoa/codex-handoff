@@ -155,7 +155,8 @@ def record(receipt, attempt_id, result):
             'Retry the same saved request only after a verified permission change and a new claim.'),
         'creation_result_uncertain': 'Reconcile this attempt through native task evidence; do not retry creation.',
         'created': 'Report the one native startup snapshot; do not repeat it if already taken. Creation alone does not prove continuation has started.',
-        'queued': 'Report queued; clientThreadId is not a ready thread ID. Recover this same operation.',
+        'queued': ('Keep this attempt queued unless the single supported clientThreadId snapshot '
+                   'uniquely confirms the ready thread. Do not poll or create again.'),
     }[decision['reason']]
     return {'dispatch_state': state['dispatch_state'], 'destination': state.get('destination'),
             'reason': decision['reason'], 'guidance': guidance, 'may_create': False,

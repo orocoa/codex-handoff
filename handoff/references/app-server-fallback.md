@@ -16,17 +16,21 @@
 
 ## 仅派发一次
 
-按照 [dispatch.md](dispatch.md) 准备项目模式交接包、接收提示、历史及已认领收据，然后运行；已冻结提示原样保留，不因改用备用端而重写：
+先按[收据协议](dispatch.md)准备已核实的项目交接包、提示、历史和收据。只有本次认领成功且未对外调用过创建，才可运行下列命令。冻结提示原样保留，不因使用备用端改写。
 
 ```text
-python3 <skill-dir>/scripts/appserver_dispatch.py --detach \
+python3 -S <skill-dir>/scripts/appserver_dispatch.py --detach \
   --receipt <receipt.json> --attempt-id <claimed-attempt> \
   --packet <packet.md> --project-id <verified-project-id> \
   --cwd <verified-local-directory> --title <receiver-title> \
   --prompt-file <receiver-prompt.txt> --source-rollout <verified-source-rollout.jsonl>
 ```
 
-助手核验交接包及所有自动生成的接收提示绑定、来源设置和新鲜 Project 列表，调用一次 `thread/start`，在发送工作前检查返回的实际生效设置，然后启动一轮。设置不一致属于错误，不能因此省略检查或悄悄接受 CLI 默认值。每次尝试的独占工作进程认领可阻止两个前台运行者使用同一创建认领。保留完整的收据、日志、运行状态和工作进程认领文件。
+连接前核对认领、包与来源设置。自动准备还会核对原请求、提示绑定、调用与来源身份、项目 ID、标题、输出目录、来源和目的地 cwd。新自动收据另绑定原请求哈希和项目 ID。已有自动请求缺少提示绑定时按原准备流程核对，不得伪装成无请求、无绑定的旧手动派发。冻结后缺少收据时停止核对，不重建。
+
+备用端必须保留观察到的来源模型和推理强度。若显式 `model` 或 `thinking` 与来源不一致，或用户明确指定 `speed`，只能走支持这些字段的原生路径。不要删除用户选择来适配备用端。projectless 不使用该适配器。
+
+助手核对新鲜项目清单与 checkout。Git 异常导致无法判定时停止。核实通过才调用一次 `thread/start`，并在发送工作前检查返回的实际设置。设置不一致时不能接受 CLI 默认值。每次尝试的独占工作进程认领可阻止两个前台运行者使用同一创建认领。保留完整收据、日志、运行状态和工作进程认领文件。
 
 若能够证明本地校验、工作进程启动、运行状态初始化、初始化 RPC 或项目核验失败发生在任何 `thread/start` 尝试之前，助手会记录确切阶段，并标记为 not-created；修复本地原因后，在同一调用下再次认领。一旦开始发送 `thread/start`，后续失败仍属结果不明，不得盲目重试。返回的候选身份是核对证据，不是已核实的目的地。运行状态记录或清理失败不会替换原始错误；助手也不会声称已释放从未取得的写入所有权。这种分类不授权绕过实际主机拒绝。
 
@@ -47,4 +51,4 @@ python3 <skill-dir>/scripts/appserver_dispatch.py --detach \
 
 不要删除写入锁文件，也不要终止无关或先前客户端的进程。更新技能不会改变已运行的工作进程；恢复旧的受阻任务属于另一项操作。不得自动改用 `codex exec`、TUI 或 `codex mcp-server`：这些方式无法确立已保存的桌面端 Local Project 归属。
 
-RPC 时限覆盖发送、缓冲消息和通知流量。失败轮次的结构化 `turn.error` 保留在私有运行状态中；创建身份保持不变。客户端版本从已安装的 VERSION 文件读取。协议测试夹具已对照 codex-cli 0.158.0-alpha.2.1 核查；CLI 更新后仍需核验受支持字段。
+RPC 时限覆盖发送、缓冲消息和通知流量。失败轮次的结构化 `turn.error` 保留在私有运行状态中，创建身份保持不变。客户端版本从已安装的 VERSION 文件读取。2026-12-15 对照 codex-cli 0.178.0-alpha.5 生成的实验性 JSON Schema 核对了项目列表、创建与首轮启动的主要字段。实际派发测试使用模拟服务。CLI 更新后仍需核验受支持字段。

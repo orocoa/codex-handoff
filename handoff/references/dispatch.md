@@ -1,70 +1,70 @@
-# Codex 桌面端本地收据协议
+# 派发收据与恢复
 
-正常原生准备通过 `prepare_handoff.py`，在一次本地操作中发布交接包/历史并调用 prepare/claim。手动备用派发、排队或结果不明的创建，以及恢复时，再读取本详细协议；并非每次交接都必须读取。收据和不得盲目重试的约束保持不变。项目模式可选 `destination_workspace` 记录已保存项目根目录，与嵌套的来源 cwd 区分；没有目标类型及该字段的旧项目收据仍以来源目录为目的地。projectless 不指定接收 cwd，来源 cwd 只用于本地保存和业务路径基准，不得把缺少目的地字段误当成项目选择证据。项目模式手动准备时，若来源与目的地不同，使用 `--destination-workspace`。收据路径在加锁前规范化；硬链接收据会被拒绝，以免原子替换使其分裂。
+正常路径按 [SKILL.md](../SKILL.md) 连续编排。仅排队转就绪、结果不明、存档冲突、旧版恢复或备用派发需要下面的细节。所有命令都以真实调用为前提，示例不授权新建对话。
 
-使用实际安装的技能路径。用观察到的值替换占位符；这些示例不授权创建任务。先满足 SKILL.md 中的显式调用条件；手动或恢复时按实际问题核验交接包和历史，并按照 [destination.md](destination.md) 确认目标类型和标题。在不可变交接包中记录确切的原生 `target`/`title`、来源 cwd、项目模式目的地 cwd 及选择依据，再在包旁准备收据。已知未选项目或用户明确不选时不查项目，不能因来源目录有代码而假定已选。将准备返回的值原样带入原生调用；收据本身不会建立项目关联。以下手动命令用于项目模式；projectless 优先从 `prepare_handoff.py` 的已保存请求恢复，不用项目模式命令隐式绑定来源目录。
+## 一次调用、一个收据
+
+同一次交接复用来源任务、`invocation_id`、目录、原摘要和收据。优先使用真实请求或轮次 ID，否则只生成一次 UUID。不要更换时间戳、ID、目录或接口来重试。新的用户调用才开始另一份独立交接。
+
+| `dispatch_state` | 可以做什么 |
+| --- | --- |
+| `prepared` | 尚未认领。按原计划完成准备和认领。 |
+| `dispatching`、`uncertain` | 可能已创建。核对本次尝试，不重新认领。 |
+| `queued` | 已有客户端 ID。只跟踪这一项，不能再创建。 |
+| `created` | 已有目的地。即使首轮未启动或失败，也保留原对话。 |
+| `failed` | 已证实未创建。修复原因为前提，按原请求重新认领。 |
+| `orphaned` | 仅适用于下述已证实未持久化的 App Server 例外。 |
+
+`claim` 加锁并原子保存 `dispatching` 和 `attempt_id`。只有本次返回 `may_create: true` 的调用方能用该尝试创建一次。收据路径在加锁前规范化，硬链接收据被拒绝。这个保证只适用于共享同一收据的协作调用者。本地写入和外部创建没有跨系统事务，结果保存失败也不允许重创。
+
+## 记录并观察一次
+
+实际 `create_thread` 结果以 JSON stdin 交给 `python3 -S <skill-dir>/scripts/native_result.py --receipt <receipt.json> --attempt-id <attempt>`。不要把快照当创建响应。无错误、无冲突且身份明确时，在同次编排中并行记录和取一次快照。若不能可靠判断原始响应（含 `content.text` 中的 JSON），先记录，再用返回的 `destination` 和状态决定是否观察。
+
+- 就绪 ID 用 `wait_threads({targets: [{threadId}], timeoutMs: 0})`，有 `hostId` 时一起传入。即使同时有客户端 ID 也只取这一次。
+- 只有 `clientThreadId` 时，若当前宿主支持客户端目标，用 `wait_threads({targets: [{clientThreadId}], timeoutMs: 0})`。不支持、缺失或无明确匹配时保留 `queued`。不能把客户端 ID 填入 `threadId`。
+- 身份冲突、错误或结果不明时不取快照。所有路径都不轮询，不因等待超时重创。
+
+若排队快照**明确且唯一**把同一客户端 ID 对应到就绪 `threadId`，主机及其他身份无冲突，先确认原结果已记为 `queued`，再更新同一尝试。无需再取一次快照。无 `hostId` 时省略该参数。
 
 ```text
-python3 <skill-dir>/scripts/dispatch.py prepare --receipt <receipt.json> --packet <packet.md> --invocation-id <stable-current-request-id> --source-thread <actual-id> --source-workspace <absolute-path>
-python3 <skill-dir>/scripts/dispatch.py claim --receipt <receipt.json>
+python3 -S <skill-dir>/scripts/dispatch.py finish --receipt <receipt.json> --attempt-id <attempt> --outcome created --client-id <same-clientThreadId> --thread-id <verified-threadId> --host-id <verified-hostId>
 ```
 
-有真实请求/轮次 ID 时使用它；否则只生成一次唯一调用 ID，并随交接包保存。重试时从收据恢复该 ID。不要为每次尝试使用新的时间戳或收据。另一次用户调用可以创建另一份收据：已选同一项目时沿用该项目内既定目录；新的 projectless 交接使用当前 cwd 内既定目录，默认 `work/handoffs` 及其 `history/`。旧归档仅作恢复证据或恢复原操作，不跨项目作为新输出，也不扩大写入边界。
+只报告观测到的结果。运行中证明已启动，排队表示等待。就绪 ID 的快照空闲、缺失或失败时报告“已创建，启动未确认”，保留链接并说明实际快照错误。仅有客户端 ID 时不要编造任务链接。
 
-`claim` 在文件锁下原子持久化 `dispatching` 和 `attempt_id`。若 `may_create` 为 false，恢复已保存操作，不调用创建。若为 true，使用返回的尝试 ID，最多调用一次 `create_thread`；只有项目模式可使用 App Server `thread/start`。收据持久化必须在创建调用前成功。检查当前实际工具/协议 schema 及其授权要求。
+## 创建失败或结果不明
 
-记录实际结果：
+使用 `dispatch.py show --receipt <receipt.json>` 查看已有收据。原生助手将矛盾身份、超时、未知错误或带身份的错误记为 `uncertain`，中断也可能留下 `dispatching`。`observed_destinations` 是有限的候选证据，`observed_error` 为截取的工具信息。报告时隐去敏感细节，未知原因保持未知。
 
-```text
-python3 <skill-dir>/scripts/dispatch.py finish --receipt <receipt.json> --attempt-id <returned-attempt> --outcome created --thread-id <returned-threadId> --host-id <returned-hostId>
-```
-
-host-id 不可用时省略。设置仍在准备时使用 `--outcome queued --client-id <returned-clientThreadId>`。客户端 ID 不是就绪任务 ID。将该排队操作匹配到就绪任务后，以 `created` 完成同一次尝试；客户端 ID 会保留。绝不能用另一个目的地替换已记录的目的地。
-
-对于超时、中断或结果不明的响应，使用 `--outcome uncertain --note <observed-failure>`；若被中断，也可以保留已持久化的 `dispatching` 状态。这两种状态都不能再次认领。按照确切唯一的交接包标记和来源任务，在原生 `list_threads`/`read_thread` 结果中查找；可用时核验实际初始提示和环境。仅一个已核实匹配可以登记为 created。有限列表中没有匹配、经过了一段时间或标题相似，都不能证明任务不存在。多个匹配或无法核验时，操作保持未解决；报告具体问题并保留交接包。不要自动创建替代任务。
-
-只有明确的创建前拒绝，或其他已核实、能证明未创建任务的证据，才允许 `--outcome not-created --note <specific-evidence>`。这会转为 `failed`，此后新的认领产生新的尝试令牌。旧尝试结果不能更改新尝试。助手无法验证人工填写的说明是否属实：判断工具证据仍是代理的责任。它不为重试授予额外授权。
-
-仅限 App Server stdio 备用路径：`thread/start` 可能在轮次持久化前返回有效 ID。若该进程在 `turn/start` 前退出，且新的 App Server 连接同时确认 `thread/resume` 返回 **no rollout**，完整的 `thread/list` 中也没有匹配 ID，先前的 `created` 收据才可通过 `--outcome not-persisted --note <these exact observations>` 完成。丢失的 ID 会保留在 `orphaned_destinations`；下一次 `claim` 才可在同一调用下授权一次替代尝试。不能将此例外用于超时、仍在运行的进程、已有任何轮次的任务，或仅在有限列表中缺少条目的情况。不要手动编辑收据。
-
-使用 `show --receipt <receipt.json>` 检查状态。损坏或较旧 schema 的收据会被安全拒绝，并保持原样；根据交接包和原生工具证据核对，不要覆盖。不要用此助手重写历史收据。
-
-此保证仅限本地且有条件：使用同一收据的协作调用者，每个尚未解决的尝试只能获得一次认领。文件与 Codex 外部任务创建之间不存在跨系统事务。若创建成功但结果保存失败，先前的 dispatching 状态会阻止盲目重试。收据不能替代任务核验；模拟测试也不证明真实应用绝不会重复创建任务。
+1. 在原生 `list_threads` 和 `read_thread` 中按唯一包路径与来源任务核对，能看到初始提示和环境时一并核验。只有唯一匹配可记录 `created`。多个匹配、相似标题、时间已过或有限列表中无结果都不足以下结论。
+2. 仅有能够证明创建前被拒绝或确实未创建的证据时，才可用 `--outcome not-created --note <evidence>` 记为 `failed`。助手只自动识别无返回身份、完全匹配的执行前 `MCP tool call requires approval, but approval policy is never` 错误。它与自动审核拒绝不同。按[权限恢复](setup.md#permissions-and-recovery)核实生效变更，再提交原请求。不要切到备用接口绕过拒绝。
+3. 不确定时保留原件并说明具体阻碍。手动记录用 `dispatch.py finish --receipt <receipt.json> --attempt-id <attempt>` 加相应结果参数。可用 `--outcome uncertain --note <failure>`、`--outcome queued --client-id <clientThreadId>` 或 `--outcome created --thread-id <threadId>`。保留已知主机与客户端 ID，不替换已登记的目的地。旧令牌不可更新新尝试。调用方负责核实证据。
 
 <a id="frozen-request-and-prompt-integrity"></a>
 
 ## 冻结请求与提示完整性
 
-新准备会写入 `handoff-request-v2` 封装，包含未改变的用户计划和确切的 `receiver_prompt_sha256`；目标类型和保存路径也是该计划的一部分。`summary`/`next_action` 保持原对话语言和必要信息，不能为重试改写。交接包/历史发布成功后，相邻 `.prompt-integrity.json` 会在提示/请求发布或认领前，绑定提示绝对路径、哈希值和规范化的 `history_dir`。这样可避免归档失败留下指向未发布归档的新提示。后续在冻结前中断时，仍可核验已保存提示。可将保存的 v2 封装或旧版扁平 `.request.json` 直接作为 stdin 传给 `prepare_handoff.py --compact`；无需手动修改请求。
+新自动准备先发布包和历史，再保存提示绑定及提示，持久化 `prepared` 收据，发布 `.request.json` 后才能认领。请求沿用 `handoff-request-v2`，含完整计划和 `receiver_prompt_sha256`。新自动收据增加原请求字节的 `request_sha256`，项目模式另含 `project_id`。提示旁的 `.prompt-integrity.json` 绑定绝对路径、哈希和规范历史目录。收据记录包的身份与哈希。
 
-新认领前，准备过程会检查这些绑定；若已保存绑定包含 `history_dir`，也会检查归档冲突。提示被修改或截断时会失败，原请求/收据保留；不能读取改后文字并重新计算哈希来接受它。不要通过删除或重写绑定来修复。缺少归档字段的现有附属文件保持字节不变，而冻结请求已绑定完整计划。对于没有绑定的旧版扁平冻结请求，助手会重建本版本包含的已知旧版仅引用交接包的提示生成逻辑，只接受完全相同的字节。未知旧版提示措辞，或缺失的未绑定旧版提示，需要基于证据核对；保留全部原件。可识别的旧请求和提示保持字节不变，只新增附属文件。一旦绑定，未变更的提示可跨提示生成逻辑升级保留；旧提示可能没有新的内联来源/归档元数据，不得自动重写。
+- **原调用恢复**。在原目录使用保存的 v2 或兼容扁平 `.request.json` 作为 `prepare_handoff.py --compact` 的 stdin。保留原目标、标题、摘要、下一步、路径和明确的模型、推理、速度选择。不得改写冻结计划、手工补哈希或用新请求替换旧请求。
+- **已有冻结请求却缺收据**。立即停止准备并核对原调用。缺件不能证明未派发。保留文件，查找原收据和原生证据，不以手动 `prepare`、删除文件、换 ID 等方式重建尝试。
+- **内容冲突**。新旧计划、收据、交接包、已绑定历史目录或提示不一致时保留原件，按证据核对。已冻结提示在升级后仍复用原字节。丢失的绑定提示仅能按已知渲染方式重建并匹配原哈希。旧版未绑定提示须与已知原文完全一致，缺失或无法识别则停止。旧请求和已有附属文件不为升级重写。
+- **冻结前中断**。仅在尚未绑定历史时，可修正不兼容的历史目录，保留调用、输出目录与交接包身份。已产生绑定后沿用原计划。历史冲突见[连续性](continuity.md)。
 
-冻结新请求或认领前，交接包/提示/历史必须发布完成。若冻结前发现历史目录不兼容，在同一调用下选择合规目录，保留交接包/摘要身份。冻结请求不得仅为适应新历史目录、切换目标类型或绑定另一 cwd 而更改；使用下述适用的旧版恢复协议。同次恢复保留原请求/提示和收据，不能以“新的 projectless 目录”为由重创尚未解决的操作。
+## 手动项目派发与旧版异常
 
-## 一次启动观察
+手动命令仅用于独立准备的项目交接包，不用于补造自动收据。按[位置核实](destination.md)记录准确的目标、标题、来源 cwd、目的地 cwd 与依据，先核实包和历史。若来源为项目子目录，`prepare` 另加 `--destination-workspace <saved-project-root>`。旧项目收据未记录该字段时按来源目录处理。projectless 通过原准备脚本恢复，不用项目命令绑定目录。
 
-只有无错误、无冲突且已确认的 `threadId`，才允许一次 `wait_threads(timeoutMs: 0)` 快照，包括以 JSON 形式返回在 `content.text` 中的身份。并行记录原始创建结果和获取快照；不明或冲突的 ID 不能作为快照目标。若调用者无法可靠分类原始身份，先记录结果，再仅使用 `created` 结果的权威 `destination.threadId`，在同一次编排调用中获取快照。运行中是已启动的证据；排队中表示等待启动。就绪 ID 的快照数据为空闲、缺失或失败时，含义是**已创建、启动未确认**，不能认定未创建。保留目的地并说明实际快照错误。仅有客户端 ID 时，不能作为 `wait_threads` 目标。观察一次后停止；不要轮询业务工作，也不要为得到更强的启动确认而重新创建目的地。
+```text
+python3 -S <skill-dir>/scripts/dispatch.py prepare --receipt <receipt.json> --packet <packet.md> --invocation-id <request-id> --source-thread <actual-id> --source-workspace <absolute-path>
+python3 -S <skill-dir>/scripts/dispatch.py claim --receipt <receipt.json>
+```
 
-## 原生结果记录
+旧版可能在历史发布失败前就冻结请求。仅在原收据完整、确证从未认领时处理此类失败。保留原请求、包和提示，在包旁添加不可变修正说明，写明原请求、修正归档、来源 cwd 和核实的目的地。用 `history.py` 按原 ID、标题、来源发布相同包。若旧提示误把子目录当成目的地，保留原文并另存指向原包和更正说明的恢复提示。只有已核实旧计划和原收据仍允许该恢复时才继续，绑定冲突立即停止。不得据此修改已认领操作或改变项目选择。
 
-快速路径可将实际 `create_thread` MCP 结果作为 JSON stdin，传给 `native_result.py --receipt ... --attempt-id ...`。助手调用的是此收据协议，不是外部创建 API。它识别就绪和排队身份，以及已知且完全匹配的执行前 `approval policy is never` 拒绝。带有任何返回身份的错误、相互冲突的负载或未知失败，都保持 `uncertain`；绝不因缺少 ID 而猜测未创建。结果记录失败不允许再次调用创建。
+## App Server 专用例外
 
-对于失败或不明结果，助手在尝试说明中保留有长度上限的返回错误摘录，并在可用时以 `observed_error` 返回。这是观察证据，不是诊断：对用户报告时应隐去敏感细节；若工具未解释根因，应说明根因未知。保留的错误消息不授权另一次创建尝试。
+`created` 只表示有目的地。按[备用路径](app-server-fallback.md)查看同次 `.runtime.json` 中的任务、轮次、错误、`requestMethod` 和 `writerReleased`。需要用户处理时给出已有任务链接，不代答、不删除锁、不停止其他客户端。若结果不明而运行记录含任务 ID，核对同一个 ID。
 
-对于不明结果，它还会在说明和 `observed_destinations` 中保留有长度上限的返回 ID。这些是用于核对同一次尝试的未核实候选，不会写入权威目的地，也不会允许再次认领，即使某个候选看起来合理。
-
-已知策略冲突标记为 `failed`，不属于自动审核拒绝。恢复需要已核实的权限变更，以及对同一保存请求的新认领。不能仅因设置改变就替换尚未解决的尝试或已有目的地。受支持的受限模式及其局限见 [setup.md](setup.md#permissions-and-recovery)。
-
-## App Server 运行状态
-
-创建身份与执行状态分别记录。即使首轮随后失败或需要输入，`created` 收据仍是目的地的不可变证据。读取同一次尝试的 `.runtime.json`，查看 `state`、`threadId`、`turnId`、`writerReleased` 及任何 `requestMethod`/错误。启动响应不能证明桌面端可以接管任务。助手在完成、失败或收到交互请求后，关闭自己的 App Server；只有该进程退出后才记录 `writerReleased: true`。这不能证明其他客户端此后尚未取得该任务。
-
-若为 `attention_required`，报告请求类型和已有任务链接。不要代用户批准、自动恢复同一受阻操作、删除锁文件、终止另一客户端的进程或创建替代任务。启动/设置失败后，若收据为 `uncertain` 且运行状态中有任务 ID，必须核对同一个 ID，不得盲目重试。技能更新前已启动的工作进程保留其已加载代码；更新技能不会恢复这些进程。
-
-## 旧版准备在认领前停止
-
-新准备先发布历史，再创建新提示/绑定；只有交接包/历史/提示发布成功后，才冻结 `.request.json`。因此，在提示尚未绑定时，已知不兼容的历史目录可在同一调用/输出目录下修正；交接包、摘要和其他身份字段保持不变。已经绑定的归档冲突需要保留原件并核对，即使请求尚未冻结也一样。跨技能升级进行兼容重试时，应复用已保存的接收提示，而不是为已有调用生成新措辞。
-
-对于已因认领前历史失败而冻结的旧请求，保留每个现有文件。先根据观察到的失败和收据状态，确立未发出创建认领；仅仅缺少文件不能证明未创建任务。若结果不明，使用上面的正常核对流程。
-
-对于旧版项目准备，确立认领前失败后，在交接包旁新增不可变修正说明，记录修正后的归档路径、原请求路径、实际来源 cwd 和已核实的目的地 cwd。使用 `history.py`，按修正后的归档及原交接包 ID/标题/来源发布未变更的包。若旧版包/提示把嵌套来源 cwd 当作接收 cwd，还需在旁边保存新的不可变恢复提示。该提示应同时指向未变更的包和修正说明；明确说明旧 cwd 仅是来源，接收端核验使用说明中的目的地 cwd。保留原提示，并在此次创建时发送恢复提示。只有现有正确提示已与新鲜核实的目的地一致时，才可复用它。在原生创建参数中保留当前证据支持的、用户明确选择的 model/thinking。随后使用原收据路径、交接包、调用和来源执行 `dispatch.py prepare` 和 `claim`；目的地工作区不同时，传入已核实的目的地工作区。只有此次新的成功认领才允许一次创建调用。继续使用同一收据，不重写请求，也不替换调用。旧请求继续记录被拒绝的归档选择；修正说明记录实际归档。此例外不是将已选项目真实失配降级为 projectless 的途径。
+仅当 `thread/start` 后进程在 `turn/start` 前退出，新连接确认 `thread/resume` 返回 **no rollout**，且完整 `thread/list` 中无该 ID，才可对原 `created` 使用 `--outcome not-persisted --note <exact-evidence>`。原 ID 会在下一次认领时保留于 `orphaned_destinations`。只有同一调用的新认领才允许一次替代尝试。超时、仍在运行、已有轮次或列表不完整均不适用。

@@ -17,6 +17,8 @@ import sys
 import time
 
 import dispatch
+import prepare_handoff
+from resolve_target import git_root
 
 
 def source_context(path, record):
@@ -139,26 +141,67 @@ def fail_before_worker(receipt, attempt, message):
         return True
 
 
-def verify_prompt_integrity(packet, prompt_file, prompt_bytes):
-    """Check automatic preparation bindings; preserve legacy manual fallback."""
-    packet, prompt_file = Path(packet), Path(prompt_file)
+def read_prepared_plan(record, prompt_file, prompt_bytes):
+    """Use the receipt's canonical packet path even when the caller passed an alias."""
+    packet = Path(record['packet_path'])
     sidecar = packet.with_suffix('.prompt-integrity.json')
     request = packet.with_suffix('.request.json')
-    frozen = json.loads(request.read_text()) if request.exists() else None
-    bound = isinstance(frozen, dict) and frozen.get('schema') == 'handoff-request-v2'
-    if not sidecar.exists():
-        if bound:
-            raise ValueError('Missing prepared receiver prompt integrity record')
-        return
+    if not request.exists():
+        if ('request_sha256' in record or 'project_id' in record or sidecar.exists()
+                or request.is_symlink() or sidecar.is_symlink()):
+            raise ValueError('Missing original handoff request; reconcile before dispatch')
+        return None  # Manual legacy dispatch has no generated request or prompt binding.
+    raw = request.read_bytes()
+    dispatch.verify_request(record, raw)
+    frozen = json.loads(raw)
+    if not isinstance(frozen, dict):
+        raise ValueError('Invalid frozen handoff request')
+    if not sidecar.is_file():
+        raise ValueError('Missing prepared receiver prompt integrity record')
     identity = json.loads(sidecar.read_text())
     digest = hashlib.sha256(prompt_bytes).hexdigest()
     if (not isinstance(identity, dict) or identity.get('schema') != 'handoff-prompt-v1'
             or not isinstance(identity.get('prompt_path'), str)
-            or Path(identity['prompt_path']).resolve() != prompt_file.resolve()
+            or Path(identity['prompt_path']).resolve() != Path(prompt_file).resolve()
             or identity.get('sha256') != digest):
         raise ValueError('Receiver prompt integrity mismatch; refusing thread/start')
-    if bound and frozen.get('receiver_prompt_sha256') != digest:
-        raise ValueError('Receiver prompt differs from frozen request; refusing thread/start')
+    if 'schema' in frozen:
+        if (frozen['schema'] != 'handoff-request-v2'
+                or set(frozen) != {'schema', 'plan', 'receiver_prompt_sha256'}):
+            raise ValueError('Invalid frozen handoff request envelope')
+        if frozen['receiver_prompt_sha256'] != digest:
+            raise ValueError('Receiver prompt differs from frozen request; refusing thread/start')
+        frozen = frozen['plan']
+    plan, _, _, destination, _, _ = prepare_handoff.normalize_plan(frozen)
+    if 'history_dir' in identity and identity['history_dir'] != plan['history_dir']:
+        raise ValueError('Receiver prompt history differs from frozen request')
+    if 'request_sha256' not in record:
+        # Older automatic receipts only bound the packet. Comparing the plan to
+        # CLI arguments alone would miss a coordinated change to both inputs.
+        expected = prepare_handoff.expected_packet(plan, destination)
+        if hashlib.sha256(expected.encode()).hexdigest() != record['packet_sha256']:
+            raise ValueError('Frozen request differs from original packet')
+    return plan
+
+
+def verify_plan(plan, record, args, context):
+    """An App Server dispatch cannot silently replace a frozen native choice."""
+    if plan is None:
+        return
+    if plan.get('target_type', 'project') != 'project' or plan.get('project_id') != args.project_id:
+        raise ValueError('Project target differs from frozen request')
+    destination = record.get('destination_workspace', record['source_workspace'])
+    if (plan['source_thread_id'] != record['source_thread_id'] or plan['invocation_id'] != record['invocation_id']
+            or plan['workspace'] != record['source_workspace']
+            or plan.get('destination_workspace', plan['workspace']) != destination
+            or plan['output_dir'] != str(Path(record['packet_path']).parent)
+            or plan['title'] != args.title):
+        raise ValueError('Source, destination or title differs from frozen request')
+    if 'speed' in plan:
+        raise ValueError('Explicit speed requires native desktop dispatch')
+    for choice, source in (('model', 'model'), ('thinking', 'effort')):
+        if choice in plan and plan[choice] != context[source]:
+            raise ValueError(f'Explicit {choice} differs from source; use native desktop dispatch')
 
 
 def write_runtime(path, state, **fields):
@@ -287,12 +330,11 @@ def verify_project(projects, project_id, source, destination):
         if not all(contains(root, path) for path in (source, destination)):
             continue
         # Matching path ancestry alone must not accept a nested Git repository.
-        checkouts = []
-        for path in dict.fromkeys((root, source, destination)):
-            probe = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'],
-                                   capture_output=True, text=True, timeout=5)
-            checkouts.append(Path(probe.stdout.strip()).resolve() if probe.returncode == 0 else None)
-        if all(checkout == checkouts[0] for checkout in checkouts):
+        try:
+            checkouts = {git_root(path, timeout=5) for path in dict.fromkeys((root, source, destination))}
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError('Cannot verify Project checkout: ' + str(exc)) from exc
+        if len(checkouts) == 1:
             return
     raise RuntimeError('Source/destination cwd no longer share the claimed saved Project checkout')
 
@@ -395,9 +437,15 @@ def main():
     record = dispatch.read(receipt)
     if record['dispatch_state'] != 'dispatching' or record['attempt_id'] != args.attempt_id:
         parser.error('receipt is not claimed by this attempt; refusing thread/start')
+    # A projectless attempt can only belong to the native path. Do not mark it
+    # retryable if a caller accidentally tries this adapter after a native send.
+    if record.get('target_type', 'project') != 'project':
+        parser.error('projectless handoff requires native desktop dispatch')
     def local_error(message):
         fail_before_worker(receipt, args.attempt_id, message)
         parser.error(message)
+    if not args.project_id.strip() or record.get('project_id', args.project_id) != args.project_id:
+        local_error('project ID differs from claimed receipt')
     if Path(args.packet).resolve() != Path(record['packet_path']):
         local_error('packet does not match claimed receipt')
     try:
@@ -414,7 +462,7 @@ def main():
     try:
         prompt_bytes = Path(args.prompt_file).read_bytes()
         prompt = prompt_bytes.decode('utf-8')
-        verify_prompt_integrity(args.packet, args.prompt_file, prompt_bytes)
+        plan = read_prepared_plan(record, args.prompt_file, prompt_bytes)
     except (OSError, ValueError, TypeError) as exc:
         local_error(str(exc))
     if Path(args.packet).name not in prompt:
@@ -423,6 +471,7 @@ def main():
         local_error('startup-timeout must be positive')
     try:
         context = source_context(args.source_rollout, record)
+        verify_plan(plan, record, args, context)
         settings = start_settings(context)
         verify_destination_permissions(context, record['source_workspace'], args.cwd)
     except (OSError, ValueError) as exc:

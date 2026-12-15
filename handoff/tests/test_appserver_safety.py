@@ -16,6 +16,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 import appserver_dispatch as runner
 import dispatch
+import prepare_handoff
 
 
 FAKE = r'''#!/usr/bin/env python3
@@ -91,16 +92,14 @@ for line in sys.stdin:
 
 
 class DispatchSafety(unittest.TestCase):
-    def fixture(self, mode, workspace=False, nested_source=False):
+    def fixture(self, mode, workspace=False, nested_source=False, prepared=None):
         root = Path(os.environ.get('HANDOFF_TEST_ROOT', str(Path.cwd() / 'work' / 'handoff-safety-tests'))) / uuid.uuid4().hex
         root.mkdir(parents=True)
         source_workspace = root / 'source-subdir' if nested_source else root
         source_workspace.mkdir(exist_ok=True)
         (root / 'codex').write_text(FAKE)
         (root / 'codex').chmod(0o755)
-        packet, prompt, source = root / 'packet.md', root / 'prompt.txt', root / 'source.jsonl'
-        packet.write_text('# Next action\nContinue existing work.\n')
-        prompt.write_text('Read packet.md and continue.')
+        source = root / 'source.jsonl'
         policy = {'type': 'workspace-write', 'network_access': False, 'writable_roots': [str(root)],
                   'exclude_tmpdir_env_var': True, 'exclude_slash_tmp': True} if workspace else {'type': 'danger-full-access'}
         context = {'cwd': str(source_workspace), 'model': 'observed-source-model', 'effort': 'high',
@@ -109,10 +108,24 @@ class DispatchSafety(unittest.TestCase):
         source.write_text(json.dumps({'type': 'session_meta', 'payload': {
                               'id': 'source-test', 'model_provider': 'observed-provider'}}) + '\n' +
                           json.dumps({'type': 'turn_context', 'payload': context}) + '\n')
-        receipt = root / 'packet.receipt.json'
-        dispatch.prepare(receipt, packet, 'invocation-test', 'source-test', source_workspace,
-                         destination_workspace=root if nested_source else None)
-        attempt = dispatch.claim(receipt)['receipt']['attempt_id']
+        if prepared is None:
+            packet, prompt = root / 'packet.md', root / 'prompt.txt'
+            packet.write_text('# Next action\nContinue existing work.\n')
+            prompt.write_text('Read packet.md and continue.')
+            receipt = root / 'packet.receipt.json'
+            dispatch.prepare(receipt, packet, 'invocation-test', 'source-test', source_workspace,
+                             destination_workspace=root if nested_source else None)
+            attempt = dispatch.claim(receipt)['receipt']['attempt_id']
+        else:
+            plan = dict(output_dir=str(root), workspace=str(source_workspace), source_host='local',
+                        source_thread_id='source-test', invocation_id='invocation-test', title='Next',
+                        summary='Authorized test work', next_action='Continue existing work.', **prepared)
+            if plan.get('target_type') != 'projectless':
+                plan.setdefault('project_id', 'project-test')
+                plan['destination_workspace'] = str(root)
+            result = prepare_handoff.prepare(plan)
+            receipt, attempt = Path(result['receipt']), result['attempt_id']
+            packet, prompt = Path(result['packet']), Path(result['prompt_file'])
         command = [sys.executable, str(SCRIPTS / 'appserver_dispatch.py'), '--receipt', str(receipt),
                    '--attempt-id', attempt, '--packet', str(packet), '--project-id', 'project-test',
                    '--cwd', str(root), '--title', 'Next', '--prompt-file', str(prompt),
@@ -120,6 +133,91 @@ class DispatchSafety(unittest.TestCase):
         env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
                    HANDOFF_FAKE_ROOT=str(root), HANDOFF_FAKE_MODE=mode)
         return root, receipt, attempt, command, env
+
+    def assert_rejected_before_connection(self, root, command, env):
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=8)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertFalse((root / 'writer.lock').exists())
+        self.assertFalse((root / 'requests.jsonl').exists())
+
+    def test_projectless_receipt_cannot_start_worker_or_reopen_native_attempt(self):
+        root, receipt, attempt, command, env = self.fixture('complete', prepared={'target_type': 'projectless'})
+        before = receipt.read_bytes()
+        self.assert_rejected_before_connection(root, command + ['--detach'], env)
+        self.assertEqual(before, receipt.read_bytes())
+        self.assertFalse(dispatch.claim(receipt)['may_create'])
+
+    def test_prepared_dispatch_preserves_matching_choices_and_nested_source(self):
+        choices = {'model': 'observed-source-model', 'thinking': 'high'}
+        root, receipt, attempt, command, env = self.fixture('complete', nested_source=True, prepared=choices)
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        requests = [json.loads(line) for line in (root / 'requests.jsonl').read_text().splitlines()]
+        started = next(r['params'] for r in requests if r['method'] == 'thread/start')
+        self.assertEqual(started['projectId'], 'project-test')
+        turn = next(r['params'] for r in requests if r['method'] == 'turn/start')
+        self.assertEqual((turn['model'], turn['effort']), (choices['model'], choices['thinking']))
+        self.assertEqual(dispatch.read(receipt)['dispatch_state'], 'created')
+
+    def test_prepared_dispatch_rejects_project_drift_and_loss_of_explicit_choices(self):
+        for plan in ({'project_id': 'other-project'}, {'model': 'other-model'},
+                     {'thinking': 'low'}, {'speed': 'fast'}):
+            with self.subTest(plan=plan):
+                root, receipt, attempt, command, env = self.fixture('complete', prepared=plan)
+                self.assert_rejected_before_connection(root, command, env)
+                self.assertEqual(dispatch.read(receipt)['dispatch_state'], 'failed')
+
+    def test_bound_request_cannot_disappear_or_change_after_claim(self):
+        for change in ('missing', 'rewritten'):
+            with self.subTest(change=change):
+                root, receipt, attempt, command, env = self.fixture('complete', prepared={})
+                packet = Path(dispatch.read(receipt)['packet_path'])
+                request = packet.with_suffix('.request.json')
+                if change == 'missing':
+                    request.rename(root / 'saved-request')
+                    packet.with_suffix('.prompt-integrity.json').rename(root / 'saved-binding')
+                else:
+                    request.write_bytes(request.read_bytes() + b'\n')
+                self.assert_rejected_before_connection(root, command, env)
+
+    def test_old_receipts_still_check_flat_and_v2_request_identity(self):
+        for legacy in (True, False):
+            for case in ('unchanged', 'wrong-project', 'retargeted-request', 'wrong-title', 'lost-choice'):
+                with self.subTest(legacy=legacy, case=case):
+                    plan = {'project_id': 'other-project'} if case in ('wrong-project', 'retargeted-request') else {}
+                    if case == 'lost-choice':
+                        plan['thinking'] = 'low'
+                    root, receipt, attempt, command, env = self.fixture('complete', prepared=plan)
+                    # Reproduce the on-disk format before receipts bound request bytes and project ID.
+                    original = dispatch.read(receipt)
+                    del original['project_id'], original['request_sha256']
+                    receipt.write_text(json.dumps(original))
+                    request = Path(original['packet_path']).with_suffix('.request.json')
+                    frozen = json.loads(request.read_bytes())
+                    if case == 'retargeted-request':
+                        frozen['plan']['project_id'] = 'project-test'
+                    if case == 'wrong-title':
+                        command[command.index('--title') + 1] = 'Different title'
+                    request.write_text(json.dumps(frozen['plan'] if legacy else frozen))
+                    if case != 'unchanged':
+                        self.assert_rejected_before_connection(root, command, env)
+                    else:
+                        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=8)
+                        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                        self.assertEqual(dispatch.read(receipt)['dispatch_state'], 'created')
+
+    def test_unknown_git_checkout_blocks_thread_start(self):
+        root, receipt, attempt, command, env = self.fixture('complete')
+        git = root / 'git'
+        git.write_text('#!/bin/sh\necho "synthetic git failure" >&2\nexit 128\n')
+        git.chmod(0o755)
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=8)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        methods = [json.loads(line)['method'] for line in (root / 'requests.jsonl').read_text().splitlines()]
+        self.assertIn('project/list', methods)
+        self.assertNotIn('thread/start', methods)
+        self.assertEqual(dispatch.read(receipt)['dispatch_state'], 'failed')
 
     def test_interactive_requests_release_writer_without_grant_or_duplicate(self):
         for method in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval',

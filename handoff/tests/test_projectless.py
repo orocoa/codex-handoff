@@ -113,8 +113,11 @@ class Projectless(unittest.TestCase):
             prompt_text = prompt_text.replace('先用一条进度说明“上下文已接收；接下来……”；', '', 1)
         prompt.write_text(prompt_text)
         if frozen:
+            dispatch.prepare(packet.with_suffix('.receipt.json'), packet, plan['invocation_id'],
+                             plan['source_thread_id'], self.root, target_type='projectless')
             (output / (stem + '.request.json')).write_text(json.dumps(plan, ensure_ascii=False, sort_keys=True, indent=2) + '\n')
-        return plan, {p: p.read_bytes() for p in output.iterdir() if p.is_file() and p.name.startswith(stem)}
+        return plan, {p: p.read_bytes() for p in output.iterdir() if p.is_file() and p.name.startswith(stem)
+                      and not p.name.endswith(('.receipt.json', '.lock'))}
 
     def test_known_flat_projectless_request_and_prompt_stay_byte_identical(self):
         plan, saved = self.legacy_fixture()

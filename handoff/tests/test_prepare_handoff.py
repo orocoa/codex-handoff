@@ -277,7 +277,10 @@ class FastPreparation(unittest.TestCase):
             self.assertEqual(path.read_bytes(), data)
         self.assertFalse(alternate.exists())
         self.assertFalse(list(output.glob('*.request.json')))
-        self.assertFalse(list(output.glob('*.receipt.json')))
+        receipt = next(output.glob('*.receipt.json'))
+        self.assertEqual(dispatch.read(receipt)['dispatch_state'], 'prepared')
+        with self.assertRaises(FileNotFoundError):
+            dispatch.claim(receipt)
 
     def test_unchanged_retry_repairs_missing_history_index(self):
         original_atomic = prepare_handoff.history.atomic
@@ -357,7 +360,10 @@ class FastPreparation(unittest.TestCase):
         prompt.write_text('Truncated')
         with self.assertRaisesRegex(ValueError, 'prompt changed'):
             prepare_handoff.prepare(self.plan)
-        self.assertFalse(list(Path(self.plan['output_dir']).glob('*.receipt.json')))
+        receipt = next(Path(self.plan['output_dir']).glob('*.receipt.json'))
+        self.assertIsNone(dispatch.read(receipt)['attempt_id'])
+        with self.assertRaises(FileNotFoundError):
+            dispatch.claim(receipt)
 
     def _legacy_fixture(self, prompt_text=None):
         # Build actual flat-request/legacy-renderer artifacts without running a
@@ -381,6 +387,8 @@ class FastPreparation(unittest.TestCase):
             packet, self.plan['project_id'], self.root, 'continue_now'))
         plan = dict(self.plan, history_dir=str(output / 'history'), continuation='continue_now')
         request = output / (stem + '.request.json')
+        dispatch.prepare(packet.with_suffix('.receipt.json'), packet, plan['invocation_id'],
+                         plan['source_thread_id'], self.root)
         request.write_text(json.dumps(plan, ensure_ascii=False, sort_keys=True, indent=2) + '\n')
         return packet, prompt, request
 
@@ -398,7 +406,7 @@ class FastPreparation(unittest.TestCase):
         old = {p: p.read_bytes() for p in (packet, prompt, request)}
         with self.assertRaisesRegex(ValueError, 'Unbound receiver prompt'):
             prepare_handoff.prepare(json.loads(request.read_text()))
-        self.assertFalse(list(packet.parent.glob('*.receipt.json')))
+        self.assertIsNone(dispatch.read(packet.with_suffix('.receipt.json'))['attempt_id'])
         for path, body in old.items():
             self.assertEqual(path.read_bytes(), body)
 
@@ -414,7 +422,7 @@ class FastPreparation(unittest.TestCase):
                                              summary='Local draft corrected; actual recipient is still unknown.',
                                              next_action='Wait for the user to supply the actual recipient before sending.'))
         prompt = result['create_args']['prompt']
-        self.assertIn('仅说明下列真实缺失输入并等待', prompt)
+        self.assertIn('等待用户，不执行依赖工作', prompt)
         self.assertIn('actual recipient', prompt)
         self.assertNotIn('随后同轮执行', prompt)
 

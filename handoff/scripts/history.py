@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Keep immutable handoff snapshots and a compact, rebuildable project index."""
-import argparse
 import datetime
 import fcntl
 import hashlib
@@ -134,7 +133,8 @@ def publish(archive, packet, packet_id, title, thread_id, workspace=None):
     body = packet.read_bytes()
     checksum = hashlib.sha256(body).hexdigest()
     archive.mkdir(parents=True, exist_ok=True)
-    with (archive / '.history.lock').open('a+') as lock:
+    fd = os.open(archive / '.history.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = preflight(archive, workspace)
         index, catalog, data = state['index'], state['catalog'], state['data']
@@ -173,6 +173,7 @@ def publish(archive, packet, packet_id, title, thread_id, workspace=None):
 
 
 def main():
+    import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', required=True)
     parser.add_argument('--packet', required=True)

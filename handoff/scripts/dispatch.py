@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Local dispatch receipt for Codex desktop. Never creates a task itself."""
-import argparse
 from contextlib import contextmanager
 import datetime
 import fcntl
@@ -8,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import uuid
 
 from history import atomic
@@ -36,7 +36,7 @@ def locked(path):
             raise ValueError('Hard-linked receipts are unsupported; original retained')
     check_identity()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path) + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(path) + '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'a+') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         check_identity()
@@ -51,6 +51,15 @@ def validate(data):
             raise ValueError('Invalid receipt identity; original retained')
     if 'target_type' in data and data['target_type'] not in ('project', 'projectless'):
         raise ValueError('Invalid target type; original retained')
+    if 'request_sha256' in data:
+        digest = data['request_sha256']
+        if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+            raise ValueError('Invalid request binding; original retained')
+        if data.get('target_type') != 'projectless' and not (
+                isinstance(data.get('project_id'), str) and data['project_id'].strip()):
+            raise ValueError('Receipt identity conflicts: missing bound project ID')
+    if data.get('target_type') == 'projectless' and 'project_id' in data:
+        raise ValueError('Projectless receipt cannot bind a project')
     if data.get('target_type') == 'projectless' and 'destination_workspace' in data:
         raise ValueError('Projectless receipt cannot bind a destination workspace')
     if 'destination_workspace' in data:
@@ -93,8 +102,14 @@ def save(path, data):
     atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
 
 
+def verify_request(record, raw):
+    """Compare exact bytes against independent evidence, never against stdin alone."""
+    if 'request_sha256' in record and hashlib.sha256(raw).hexdigest() != record['request_sha256']:
+        raise ValueError('Frozen request changed since preparation; retain the original attempt')
+
+
 def prepare(path, packet, invocation_id, source_thread_id, source_workspace, destination_workspace=None,
-            target_type=None):
+            target_type=None, *, request_sha256=None, project_id=None):
     packet = Path(packet).resolve()
     identity = {'packet_path': str(packet), 'packet_sha256': hashlib.sha256(packet.read_bytes()).hexdigest(),
                 'invocation_id': invocation_id, 'source_thread_id': source_thread_id,
@@ -105,6 +120,10 @@ def prepare(path, packet, invocation_id, source_thread_id, source_workspace, des
         identity['target_type'] = target_type
     if target_type == 'projectless' and destination_workspace is not None:
         raise ValueError('Projectless receipt cannot bind a destination workspace')
+    if request_sha256 is not None:
+        identity['request_sha256'] = request_sha256
+    if project_id is not None:
+        identity['project_id'] = project_id
     if destination_workspace is not None:
         if not isinstance(destination_workspace, (str, Path)) or not Path(destination_workspace).is_absolute():
             raise ValueError('Destination workspace must be an absolute path')
@@ -117,6 +136,10 @@ def prepare(path, packet, invocation_id, source_thread_id, source_workspace, des
             if any(data.get(key) != value for key, value in identity.items()):
                 raise ValueError('Receipt identity conflicts; do not replace an existing invocation')
             return data
+        # Automatic preparations persist this receipt *before* publishing the
+        # request. A frozen request without its receipt is never a new attempt.
+        if packet.with_suffix('.request.json').exists():
+            raise ValueError('Frozen request has no receipt; reconcile the existing attempt')
         data = dict(identity, schema=SCHEMA, created_at=now(), dispatch_state='prepared',
                     attempt_id=None, destination=None)
         save(path, data)
@@ -131,6 +154,8 @@ def claim(path):
         packet = Path(data['packet_path'])
         if hashlib.sha256(packet.read_bytes()).hexdigest() != data['packet_sha256']:
             raise ValueError('Packet changed since preparation; do not dispatch it')
+        if 'request_sha256' in data:
+            verify_request(data, packet.with_suffix('.request.json').read_bytes())
         if data['dispatch_state'] == 'orphaned':
             data.setdefault('orphaned_destinations', []).append({
                 'destination': data['destination'], 'note': data['resolution_note'], 'recorded_at': now()})
@@ -178,6 +203,7 @@ def finish(path, attempt_id, outcome, thread_id=None, client_id=None, host_id=No
 
 
 def main():
+    import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['prepare', 'claim', 'show', 'finish'])
     parser.add_argument('--receipt', required=True)

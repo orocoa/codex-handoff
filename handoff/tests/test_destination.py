@@ -213,6 +213,54 @@ class RoutingRegressions(unittest.TestCase):
         data = {'projects': [project('p', str(self.root), git=False)]}
         self.assertEqual(self.resolve(data, nested)['reason'], 'source_checkout_differs_from_project_local')
 
+    def test_clean_non_git_root_skips_probe_and_nested_source_needs_only_one(self):
+        nested = self.root / 'nested'
+        nested.mkdir()
+        data = {'projects': [project('p', str(self.root), git=False)]}
+        with patch.object(M.subprocess, 'run', wraps=subprocess.run) as probe:
+            self.assertEqual(self.resolve(data)['target']['projectId'], 'p')
+            probe.assert_not_called()
+            self.assertEqual(self.resolve(data, nested)['target']['projectId'], 'p')
+            probe.assert_called_once()
+
+    def test_broken_gitfile_blocks_native_and_appserver_routing(self):
+        nested = self.root / 'nested'
+        nested.mkdir()
+        (nested / '.git').write_text('gitdir: ../missing-checkout\n')
+        for data in ({'projects': [project('p', str(self.root), git=False)]},
+                     {'projects': [project('p', str(nested), git=False)]},
+                     {'data': [{'id': 'p', 'name': 'P', 'roots': [{'path': str(self.root)}]}]}):
+            with self.subTest(data=data), patch.object(M.subprocess, 'run', wraps=subprocess.run) as probe:
+                result = self.resolve(data, nested)
+                self.assertEqual(result['reason'], 'source_git_checkout_unverified')
+                self.assertNotIn('target', result)
+                probe.assert_called_once()
+
+    def test_git_cannot_skip_incomplete_nested_metadata_to_parent_checkout(self):
+        data = {'projects': [project('p', str(self.root), git=True)]}
+        nested = self.root / 'nested'
+        source = nested / 'source'
+        source.mkdir(parents=True)
+        (nested / '.git').mkdir()
+        self.assertEqual(self.resolve(data, source)['reason'], 'source_git_checkout_unverified')
+
+    def test_unknown_probe_failure_and_invalid_success_do_not_mean_non_git(self):
+        data = {'data': [{'id': 'p', 'name': 'P', 'roots': [{'path': str(self.root)}]}]}
+        for result in (subprocess.CompletedProcess([], 128, '', 'fatal: detected dubious ownership'),
+                       subprocess.CompletedProcess([], 1, '', ''),
+                       subprocess.CompletedProcess([], 0, '', '')):
+            with self.subTest(result=result), patch.object(M.subprocess, 'run', return_value=result):
+                self.assertEqual(self.resolve(data)['reason'], 'source_git_checkout_unverified')
+
+    def test_non_git_volume_does_not_inspect_ancestors_above_mount(self):
+        root = self.root.resolve()
+        error = (f'fatal: not a git repository (or any parent up to mount point {root})\n'
+                 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n')
+        with patch.object(M.subprocess, 'run', return_value=subprocess.CompletedProcess([], 128, '', error)), \
+                patch.object(M, '_has_git_marker', return_value=False) as marker:
+            self.assertIsNone(M.git_root(root))
+            marker.assert_called_once_with(root)
+
     def test_probe_timeout_fails_closed(self):
         data = {'data': [{'id': 'p', 'name': 'P', 'roots': [{'path': str(self.root)}]}]}
         with patch.object(M, 'git_root', side_effect=subprocess.TimeoutExpired('git', 10)):
